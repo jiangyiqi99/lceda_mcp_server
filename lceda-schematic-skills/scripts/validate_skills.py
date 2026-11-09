@@ -68,7 +68,9 @@ for directory in skill_dirs:
 
 
 manifest = load_json("manifest.json")
-plugin = load_json(".codex-plugin/plugin.json")
+plugin = load_json("plugin.json")
+compatibility_plugin = load_json(".codex-plugin/plugin.json")
+mcp = load_json("mcp.json")
 skill_names = [path.name for path in skill_dirs]
 if manifest.get("skills") != skill_names:
     errors.append("manifest skills do not match packaged skill directories")
@@ -76,6 +78,17 @@ if plugin.get("name") != manifest.get("name"):
     errors.append("plugin and manifest names differ")
 if plugin.get("version") != manifest.get("version"):
     errors.append("plugin and manifest versions differ")
+if compatibility_plugin.get("name") != plugin.get("name"):
+    errors.append("compatibility plugin and plugin names differ")
+if compatibility_plugin.get("version") != plugin.get("version"):
+    errors.append("compatibility plugin and plugin versions differ")
+if plugin.get("$schema") != "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json":
+    errors.append("portable plugin manifest schema is missing")
+if mcp.get("$schema") != "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json":
+    errors.append("portable MCP manifest schema is missing")
+server = mcp.get("mcpServers", {}).get("jlceda-ai-agent", {})
+if server.get("type") != "streamable-http":
+    errors.append("portable MCP server must use streamable-http")
 
 
 adapt_skill = (SKILLS / "lceda-adapt-mcp-tools" / "SKILL.md").read_text(

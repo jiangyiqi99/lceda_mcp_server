@@ -39,6 +39,8 @@ def create_mcp_server(
     registry: ProjectRegistry,
     router: RequestRouter,
     events: EventBuffer | None = None,
+    *,
+    inline_media: bool = True,
 ) -> Any:
     # MCP SDK v2 renamed FastMCP to MCPServer. Supporting both keeps the service
     # usable with the stable 1.x SDK while allowing a no-code migration to 2.x.
@@ -56,6 +58,12 @@ def create_mcp_server(
             json_response=True,
         )
 
-    register_tools(server, registry, router, events or EventBuffer())
+    register_tools(
+        server,
+        registry,
+        router,
+        events or EventBuffer(),
+        inline_media=inline_media,
+    )
     register_prompts(server)
     return server

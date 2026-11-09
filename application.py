@@ -15,13 +15,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Mount, Route, WebSocketRoute
 
-from broker.registry import ProjectRegistry
-from broker.events import EventBuffer
-from broker.router import RequestRouter
-from broker.websocket_server import WebSocketBroker
-from files.artifact_store import TemporaryArtifactStore
-from files.image_store import TemporaryImageStore
-from mcp_api.server import create_mcp_server
+from runtime import Runtime, create_runtime
 from settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -39,22 +33,20 @@ def _create_mcp_app(server: Any) -> Any:
         return server.streamable_http_app()
 
 
-def create_app(settings: Settings | None = None) -> Starlette:
-    settings = settings or Settings.from_env()
-    registry = ProjectRegistry(settings.heartbeat_timeout_seconds)
-    router = RequestRouter(registry, settings.rpc_timeout_seconds)
-    events = EventBuffer()
-    websocket_broker = WebSocketBroker(
-        registry,
-        router,
-        events,
-        registration_timeout_seconds=settings.registration_timeout_seconds,
-        heartbeat_check_seconds=settings.heartbeat_check_seconds,
-    )
-    images = TemporaryImageStore(settings.image_ttl_seconds)
-    artifacts = TemporaryArtifactStore(settings.image_ttl_seconds)
-    mcp_server = create_mcp_server(registry, router, events)
-    mcp_app = _create_mcp_app(mcp_server)
+def create_app(
+    settings: Settings | None = None,
+    *,
+    runtime: Runtime | None = None,
+    include_mcp: bool = True,
+) -> Starlette:
+    runtime = runtime or create_runtime(settings)
+    settings = runtime.settings
+    registry = runtime.registry
+    router = runtime.router
+    websocket_broker = runtime.websocket_broker
+    images = runtime.images
+    artifacts = runtime.artifacts
+    mcp_server = runtime.mcp_server
 
     async def health(_request: Request) -> JSONResponse:
         projects = await registry.list_projects()
@@ -67,6 +59,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
         )
 
     async def upload_image(request: Request) -> JSONResponse:
+        # Legacy HTTP upload compatibility for older clients and manual main.py use.
+        # Remove with the next major protocol version after those clients migrate.
         content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
         if content_type not in images.allowed_media_types:
             return JSONResponse(
@@ -126,6 +120,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
         )
 
     async def upload_artifact(request: Request) -> JSONResponse:
+        # Legacy HTTP upload compatibility for older clients and manual main.py use.
+        # Remove with the next major protocol version after those clients migrate.
         content_length = request.headers.get("content-length")
         if content_length and int(content_length) > settings.max_artifact_bytes:
             return JSONResponse(
@@ -177,7 +173,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         async with contextlib.AsyncExitStack() as stack:
-            await stack.enter_async_context(mcp_server.session_manager.run())
+            if include_mcp:
+                await stack.enter_async_context(mcp_server.session_manager.run())
             heartbeat_task = asyncio.create_task(websocket_broker.monitor_heartbeats())
             image_task = asyncio.create_task(images.cleanup_loop())
             artifact_task = asyncio.create_task(artifacts.cleanup_loop())
@@ -195,24 +192,28 @@ def create_app(settings: Settings | None = None) -> Starlette:
                 await images.close()
                 await artifacts.close()
 
+    routes = [
+        Route("/health", health, methods=["GET"]),
+        # Legacy HTTP upload/download routes; see handlers above.
+        Route("/upload/image", upload_image, methods=["POST"]),
+        Route("/files/{image_id:str}", serve_image, methods=["GET"]),
+        Route("/upload/artifact", upload_artifact, methods=["POST"]),
+        Route("/artifacts/{artifact_id:str}", serve_artifact, methods=["GET"]),
+        WebSocketRoute("/ws", websocket_broker.endpoint),
+    ]
+    if include_mcp:
+        routes.append(Mount("/", app=_create_mcp_app(mcp_server)))
+
     inner_app = Starlette(
         debug=False,
-        routes=[
-            Route("/health", health, methods=["GET"]),
-            Route("/upload/image", upload_image, methods=["POST"]),
-            Route("/files/{image_id:str}", serve_image, methods=["GET"]),
-            Route("/upload/artifact", upload_artifact, methods=["POST"]),
-            Route("/artifacts/{artifact_id:str}", serve_artifact, methods=["GET"]),
-            WebSocketRoute("/ws", websocket_broker.endpoint),
-            Mount("/", app=mcp_app),
-        ],
+        routes=routes,
         lifespan=lifespan,
     )
-    inner_app.state.registry = registry
-    inner_app.state.router = router
-    inner_app.state.events = events
-    inner_app.state.images = images
-    inner_app.state.artifacts = artifacts
+    inner_app.state.registry = runtime.registry
+    inner_app.state.router = runtime.router
+    inner_app.state.events = runtime.events
+    inner_app.state.images = runtime.images
+    inner_app.state.artifacts = runtime.artifacts
 
     return CORSMiddleware(
         app=inner_app,

@@ -21,12 +21,19 @@ def _json(path: Path) -> dict:
 
 
 def test_plugin_metadata_and_manifest_are_consistent() -> None:
-    plugin = _json(PACK / ".codex-plugin" / "plugin.json")
+    plugin = _json(PACK / "plugin.json")
+    compatibility_plugin = _json(PACK / ".codex-plugin" / "plugin.json")
+    mcp = _json(PACK / "mcp.json")
     manifest = _json(PACK / "manifest.json")
     skill_dirs = sorted(path.name for path in SKILLS.iterdir() if path.is_dir())
 
     assert plugin["name"] == manifest["name"]
     assert plugin["version"] == manifest["version"]
+    assert compatibility_plugin["name"] == plugin["name"]
+    assert compatibility_plugin["version"] == plugin["version"]
+    assert plugin["$schema"].endswith("/plugin.schema.json")
+    assert mcp["$schema"].endswith("/mcp.schema.json")
+    assert mcp["mcpServers"]["jlceda-ai-agent"]["type"] == "streamable-http"
     assert manifest["skills"] == skill_dirs
 
 

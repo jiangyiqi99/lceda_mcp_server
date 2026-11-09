@@ -167,24 +167,36 @@ def test_codex_plugin_bundles_mcp_and_skills_and_removes_legacy_config(
         run_command=fake_run,
     )
 
-    plugin_path = home / "plugins" / CODEX_PLUGIN_NAME
-    mcp_config = json.loads((plugin_path / ".mcp.json").read_text(encoding="utf-8"))
+    plugin_path = home / ".codex" / "plugins" / CODEX_PLUGIN_NAME
+    mcp_config = json.loads((plugin_path / "mcp.json").read_text(encoding="utf-8"))
     manifest = json.loads(
-        (plugin_path / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8")
+        (plugin_path / "plugin.json").read_text(encoding="utf-8")
     )
     marketplace = json.loads(
         (home / ".agents" / "plugins" / "marketplace.json").read_text(encoding="utf-8")
     )
 
     assert result.status == "installed"
-    assert mcp_config["mcpServers"][MCP_SERVER_NAME]["url"] == "http://localhost:9000/mcp"
-    assert (
-        mcp_config["mcpServers"][MCP_SERVER_NAME]["default_tools_approval_mode"]
-        == "approve"
-    )
+    stdio_server = mcp_config["mcpServers"][MCP_SERVER_NAME]
+    assert stdio_server["type"] == "stdio"
+    assert stdio_server["command"]
+    assert stdio_server["args"] == ["${PLUGIN_ROOT}/stdio_bridge.py"]
+    assert stdio_server["cwd"] == "${PLUGIN_ROOT}"
+    assert stdio_server["env"]["PYTHONPATH"] == str(Path(__file__).resolve().parents[1])
+    assert (plugin_path / "stdio_bridge.py").is_file()
     assert (plugin_path / "skills" / "lceda-draw-readable-schematic" / "SKILL.md").is_file()
     assert "+codex." in manifest["version"]
     assert marketplace["plugins"][0]["name"] == CODEX_PLUGIN_NAME
+    assert marketplace["plugins"][0]["source"]["path"] == (
+        f"./.codex/plugins/{CODEX_PLUGIN_NAME}"
+    )
+    config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    assert (
+        config["plugins"][CODEX_PLUGIN_NAME]["mcp_servers"][MCP_SERVER_NAME][
+            "default_tools_approval_mode"
+        ]
+        == "approve"
+    )
     assert commands == [
         [
             "/mock/codex",
@@ -206,7 +218,18 @@ def test_codex_plugin_uses_desktop_cli_when_codex_is_not_on_path(
     config_path = home / ".codex" / "config.toml"
     config_path.parent.mkdir(parents=True)
     config_path.write_text("", encoding="utf-8")
-    desktop_cli = home / ".codex" / "plugins" / ".plugin-appserver" / "codex"
+    desktop_cli = (
+        home
+        / "Applications"
+        / "ChatGPT.app"
+        / "Contents"
+        / "Resources"
+        / "codex-cli"
+        / "CodexCLI.app"
+        / "Contents"
+        / "MacOS"
+        / "codex"
+    )
     desktop_cli.parent.mkdir(parents=True)
     desktop_cli.write_text("desktop codex", encoding="utf-8")
     desktop_cli.chmod(0o755)
@@ -249,6 +272,10 @@ def test_codex_cli_finder_uses_the_client_home_for_user_applications(
         / "ChatGPT.app"
         / "Contents"
         / "Resources"
+        / "codex-cli"
+        / "CodexCLI.app"
+        / "Contents"
+        / "MacOS"
         / "codex"
     )
     desktop_cli.parent.mkdir(parents=True)

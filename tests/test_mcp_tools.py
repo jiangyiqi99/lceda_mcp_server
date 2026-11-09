@@ -51,6 +51,7 @@ def test_extended_eda_tools_are_registered_with_guarded_schemas() -> None:
         "project.get_info",
         "schematic.get_netlist",
         "schematic.get_primitives_bbox",
+        "schematic.detect_overlaps",
         "schematic.modify_component",
         "schematic.delete_components",
         "schematic.delete_wires",
@@ -112,6 +113,9 @@ def test_extended_eda_tools_are_registered_with_guarded_schemas() -> None:
     clear = tools["schematic.clear"].parameters
     assert clear["properties"]["include_wires"]["default"] is True
     assert clear["properties"]["include_components"]["default"] is True
+
+    overlap_check = tools["schematic.detect_overlaps"].parameters
+    assert overlap_check["required"] == ["project_id"]
 
     via = tools["pcb.create_via"].parameters
     assert via["properties"]["via_type"]["minimum"] == 0

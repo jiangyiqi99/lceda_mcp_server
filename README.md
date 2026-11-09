@@ -23,7 +23,9 @@ JLCEDA TypeScript Extension
 JLCEDA Extension API (eda.*)
 ```
 
-截图不会通过 WebSocket 传 Base64。Extension 通过 `POST /upload/image` 上传 Blob，并将 `/files/{id}` 临时 URL 返回给 MCP 调用方。图片默认 5 分钟过期，服务退出时立即删除。
+HTTP MCP 与 stdio MCP 使用同一套运行时：截图和导出文件都由 Extension 通过 WebSocket
+返回 Base64，MCP 直接返回内联数据。`/upload/*` 和 `/files/*` 仍保留给旧客户端或手动
+调用 `main.py` 的兼容路径；临时文件默认 5 分钟过期，服务退出时立即删除。
 
 ## 目录
 
@@ -61,11 +63,11 @@ python main.py
 - MCP：`http://127.0.0.1:8000/mcp`
 - Extension WebSocket：`ws://127.0.0.1:8000/ws`
 - 健康检查：`http://127.0.0.1:8000/health`
-- 图片上传：`http://127.0.0.1:8000/upload/image`
+- 兼容图片上传：`http://127.0.0.1:8000/upload/image`
 
 ## 自动配置 MCP Client
 
-后端启动后，可运行安装脚本自动扫描本机已安装的 MCP Client，并把
+可运行安装脚本自动扫描本机已安装的 MCP Client，并把
 `jlceda-ai-agent` 服务写入相应的全局配置文件：
 
 ```bash
@@ -79,13 +81,14 @@ Kilo Code、VS Code、Gemini CLI、OpenCode、Kimi Code、Zed 等常见 Client�
 TOML 无法解析时会跳过该文件。
 
 对支持 Agent Skills 且安装路径已经验证的客户端，脚本会同时安装原理图
-skills：Codex 通过 `lceda-schematic-skills` Plugin 一次安装 MCP Server 与
-skills；Claude Code 写入 MCP 配置并同步 skills 到 `~/.claude/skills`。
-其他客户端目前保持 MCP-only 安装。
+skills。Codex 通过 `lceda-schematic-skills` Plugin 启动本地 stdio bridge，
+bridge 同时提供 MCP stdio 和 `127.0.0.1:8000` 的 Extension WebSocket/Base64 通道，
+因此不需要手动运行 `main.py`。其他客户端继续使用 HTTP MCP 配置；需要使用这些
+客户端时先手动运行 `main.py`。
 
-Codex Plugin 将该 MCP Server 的 `default_tools_approval_mode` 固定为
-`approve`。嘉立创 EDA 主程序支持直接撤销修改，因此该 Server 的工具调用
-默认无需逐次批准。
+Codex Plugin 会在 Codex 的 plugin-scoped `config.toml` 设置中把该 MCP
+Server 的 `default_tools_approval_mode` 固定为 `approve`。嘉立创 EDA 主程序
+支持直接撤销修改，因此该 Server 的工具调用默认无需逐次批准。
 
 ```bash
 python install.py --list                         # 查看支持项及扫描结果
@@ -125,7 +128,7 @@ npm run build
 生成文件：
 
 ```text
-lceda_mcp_extension/build/dist/jlceda-ai-agent_v0.3.1.eext
+lceda_mcp_extension/build/dist/jlceda-ai-agent_v0.4.0.eext
 ```
 
 在嘉立创 EDA 专业版 V3 中通过“高级 → 扩展管理器 → 导入”安装。安装后必须为该扩展启用“允许外部交互”，否则官方 `SYS_WebSocket` 和 `SYS_ClientUrl` API 会拒绝 WebSocket 与图片上传。
@@ -147,7 +150,7 @@ lc_extension/src/config.ts
 
 原理图读取与检查：
 
-- `schematic.get_info`、`schematic.get_primitives_bbox`
+- `schematic.get_info`、`schematic.get_primitives_bbox`、`schematic.detect_overlaps`
 - `schematic.get_netlist`、`schematic.run_drc`
 
 `schematic.run_drc` 和 `pcb.run_drc` 返回规范化的 `errors`、`warnings` 条目：每项都
@@ -179,9 +182,11 @@ PCB：
 - `pcb.run_drc`
 
 放置或修改元件后，原理图和 PCB 的元件接口都会返回编辑器计算的精确
-`bbox`（`minX`、`minY`、`maxX`、`maxY`）。接口同时遍历当前所有其它元件进行
-包围盒相交检查；命中时在 `overlaps` 与 `warnings`（`COMPONENT_OVERLAP`）中报告
-元件标识、位号和包围盒。警告不会拒绝、撤销或回滚本次放置/修改操作。
+`bbox`（`minX`、`minY`、`maxX`、`maxY`）。原理图 `get_info` 也会为属性文字与
+独立文本返回 BBox。原理图放置/移动时仅把目标元件与当前其它元件及全部文字比较，包含
+目标元件自身的位号和值等属性文字；命中时在 `overlaps`（元件）/`text_overlaps`（文字）
+和 `warnings`（`COMPONENT_OVERLAP` / `TEXT_OVERLAP`）中报告对象与包围盒；不会对全图进行
+两两碰撞检查。警告不会拒绝、撤销或回滚本次放置/修改操作。
 
 截图：
 
@@ -196,7 +201,7 @@ PCB：
 - `eda.call_primitive`：读取图元实例的 `getState_*`/其他实例方法，或通过
   `toAsync()` → setters → `done()` 原子提交一组图元修改
 - `eda.export_file`、`eda.export_primitive_file`：执行返回一个或多个
-  `File/Blob` 的命名空间/图元实例 API，并取得临时下载 URL
+  `File/Blob` 的命名空间/图元实例 API，并取得内联 Base64 文件数据
 - `eda.subscribe`、`eda.unsubscribe`、`eda.poll_events`：事件订阅与读取
 
 `eda.call` 对可能修改工程的方法要求 `confirm_mutation=true`。需要把 File 传给导入、

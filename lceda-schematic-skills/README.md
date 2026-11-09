@@ -32,11 +32,15 @@
 
 ## 推荐安装
 
-本目录在 `lceda_mcp_server` 仓库中同时是一个 Codex Plugin：`.codex-plugin/plugin.json` 将 `skills/` 与 `.mcp.json` 声明为同一个可安装单元。项目根目录的 `install.py` 会自动采用以下策略：
+本目录在 `lceda_mcp_server` 仓库中同时是一个 Codex Plugin：根目录的 `plugin.json`、`mcp.json` 与 `skills/` 遵循当前 Agent Plugins layout；`.codex-plugin/plugin.json` 仅作为旧版 Codex 的兼容层。项目根目录的 `install.py` 会自动采用以下策略：
 
 - Codex：安装 `lceda-schematic-skills` Plugin，一次启用 MCP Server 与全部 skills；
 - Claude Code：写入 MCP 配置，并把相同 skills 安装到 `~/.claude/skills`；
 - 其他 MCP 客户端：只安装 MCP Server，直到其 Agent Skills 目录与兼容性得到明确支持。
+
+Codex 对话中的入口 skill 是 `$lceda-draw-readable-schematic`；
+`lceda-schematic-skills` 是 Plugin 名，不是 skill 名，旧的
+`$lceda_mcp_skills` 不属于本包。
 
 这些目录遵循 Agent Skills 的 `skill-name/SKILL.md` 结构，也可以手工安装。Codex 的常见 cross-runtime 目录是：
 

@@ -23,6 +23,8 @@ def register_tools(
     registry: ProjectRegistry,
     router: RequestRouter,
     events: EventBuffer,
+    *,
+    inline_media: bool = True,
 ) -> None:
     """Attach stateless tools to an MCP server instance.
 
@@ -147,7 +149,7 @@ def register_tools(
         args: list[Any] | None = None,
         filename: str | None = None,
     ) -> Any:
-        """Run a JLCEDA File-returning API and return a temporary download URL."""
+        """Run a JLCEDA File-returning API and return URL or inline base64 data."""
         capability = scope if scope in {"schematic", "pcb"} else None
         return await router.request(
             project_id,
@@ -158,6 +160,7 @@ def register_tools(
                 "method": method,
                 "args": args or [],
                 "filename": filename,
+                "inline": inline_media,
             },
             capability=capability,
         )
@@ -181,6 +184,7 @@ def register_tools(
                 "method": method,
                 "args": args or [],
                 "filename": filename,
+                "inline": inline_media,
             },
             capability=scope,
         )
@@ -242,7 +246,7 @@ def register_tools(
 
     @server.tool(name="schematic.get_info")
     async def schematic_get_info(project_id: str) -> Any:
-        """Return components, pins, nets, and wires from a project's active schematic."""
+        """Return active-schematic primitives; components, text, and attributes include exact BBoxes."""
         return await router.request(
             project_id, "schematic.get_info", capability="schematic"
         )
@@ -256,6 +260,15 @@ def register_tools(
             project_id,
             "schematic.get_primitives_bbox",
             {"primitive_ids": primitive_ids},
+            capability="schematic",
+        )
+
+    @server.tool(name="schematic.detect_overlaps")
+    async def schematic_detect_overlaps(project_id: str) -> Any:
+        """Check every component/text pair and return all exact-BBox overlaps."""
+        return await router.request(
+            project_id,
+            "schematic.detect_overlaps",
             capability="schematic",
         )
 
@@ -305,7 +318,7 @@ def register_tools(
         add_into_bom: bool = True,
         add_into_pcb: bool = True,
     ) -> Any:
-        """Place a schematic component and return its exact BBox plus advisory overlap warnings."""
+        """Place a component and return its exact BBox plus advisory component/text overlap warnings."""
         return await router.request(
             project_id,
             "schematic.place_component",
@@ -343,7 +356,7 @@ def register_tools(
         add_into_bom: bool | None = None,
         add_into_pcb: bool | None = None,
     ) -> Any:
-        """Modify a schematic component and return its exact BBox plus advisory overlap warnings."""
+        """Modify a component and return its exact BBox plus advisory component/text overlap warnings."""
         return await router.request(
             project_id,
             "schematic.modify_component",
@@ -1083,30 +1096,30 @@ def register_tools(
 
     @server.tool(name="capture.schematic")
     async def capture_schematic(project_id: str, mode: str = "fit") -> Any:
-        """Capture the active schematic and return a temporary HTTP image URL."""
+        """Capture the active schematic and return URL or inline base64 image data."""
         return await router.request(
             project_id,
             "capture.schematic",
-            {"mode": mode},
+            {"mode": mode, "inline": inline_media},
             capability="capture",
         )
 
     @server.tool(name="capture.pcb")
     async def capture_pcb(project_id: str, mode: str = "fit") -> Any:
-        """Capture the active PCB and return a temporary HTTP image URL."""
+        """Capture the active PCB and return URL or inline base64 image data."""
         return await router.request(
             project_id,
             "capture.pcb",
-            {"mode": mode},
+            {"mode": mode, "inline": inline_media},
             capability="capture",
         )
 
     @server.tool(name="capture.region")
     async def capture_region(project_id: str, region: dict[str, float]) -> Any:
-        """Capture a specified EDA canvas region and return a temporary HTTP image URL."""
+        """Capture a region and return URL or inline base64 image data."""
         return await router.request(
             project_id,
             "capture.region",
-            {"region": region},
+            {"region": region, "inline": inline_media},
             capability="capture",
         )

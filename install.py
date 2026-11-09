@@ -4,8 +4,8 @@ Run this file directly from any directory::
 
     python /path/to/mcp_server/install.py
 
-The backend is a shared Streamable HTTP service, so client configurations point
-at its HTTP endpoint instead of spawning another backend process per client.
+The backend exposes a shared HTTP fallback and a local stdio bridge. Codex
+plugins use stdio; clients without stdio support use the HTTP entry point.
 """
 
 from __future__ import annotations
@@ -30,6 +30,9 @@ MCP_SERVER_NAME = "jlceda-ai-agent"
 DEFAULT_MCP_URL = "http://127.0.0.1:8000/mcp"
 CODEX_PLUGIN_NAME = "lceda-schematic-skills"
 PLUGIN_SOURCE_DIR = Path(__file__).resolve().parent / CODEX_PLUGIN_NAME
+PLUGIN_MANIFEST_NAME = "plugin.json"
+PLUGIN_MCP_CONFIG_NAME = "mcp.json"
+STDIO_BRIDGE_SOURCE = Path(__file__).resolve().parent / "stdio_bridge.py"
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,6 +375,10 @@ def _update_json(
 _TOML_TARGET_HEADER = re.compile(
     r"^\s*\[\s*mcp_servers\s*\.\s*(?:jlceda-ai-agent|\"jlceda-ai-agent\"|'jlceda-ai-agent')\s*\]\s*(?:#.*)?$"
 )
+_CODEX_PLUGIN_POLICY_HEADER = re.compile(
+    r'^\s*\[\s*plugins\s*\.\s*["\']lceda-schematic-skills["\']\s*\.\s*'
+    r'mcp_servers\s*\.\s*["\']jlceda-ai-agent["\']\s*\]\s*(?:#.*)?$'
+)
 _TOML_ANY_HEADER = re.compile(r"^\s*\[\[?.*?\]\]?\s*(?:#.*)?$")
 
 
@@ -435,6 +442,64 @@ def _update_toml(
         _atomic_write(client.config_path, new_content)
     return InstallResult(
         client.name,
+        client.config_path,
+        "would remove" if dry_run and uninstall else "would install" if dry_run else "removed" if uninstall else "installed",
+    )
+
+
+def _remove_toml_table(content: str, header_pattern: re.Pattern[str]) -> tuple[str, bool]:
+    lines = content.splitlines(keepends=True)
+    output: list[str] = []
+    removing = False
+    found = False
+    for line in lines:
+        if header_pattern.match(line.rstrip("\r\n")):
+            removing = True
+            found = True
+            while output and not output[-1].strip():
+                output.pop()
+            continue
+        if removing and _TOML_ANY_HEADER.match(line.rstrip("\r\n")):
+            removing = False
+        if not removing:
+            output.append(line)
+    return "".join(output).rstrip() + ("\n" if output else ""), found
+
+
+def _update_codex_plugin_policy(
+    client: ClientSpec, *, uninstall: bool, dry_run: bool
+) -> InstallResult:
+    """Keep Codex approval policy in config.toml, outside portable mcp.json."""
+
+    content = client.config_path.read_text(encoding="utf-8") if client.config_path.exists() else ""
+    try:
+        parsed = tomllib.loads(content) if content.strip() else {}
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"invalid TOML: {error}") from error
+
+    content_without_policy, found_table = _remove_toml_table(
+        content, _CODEX_PLUGIN_POLICY_HEADER
+    )
+    if uninstall and not found_table:
+        return InstallResult("Codex plugin policy", client.config_path, "unchanged", "not installed")
+
+    if uninstall:
+        new_content = content_without_policy
+    else:
+        table = (
+            '[plugins."lceda-schematic-skills".mcp_servers."jlceda-ai-agent"]\n'
+            'default_tools_approval_mode = "approve"\n'
+        )
+        new_content = content_without_policy.rstrip()
+        new_content = f"{new_content}\n\n{table}" if new_content else table
+
+    tomllib.loads(new_content) if new_content.strip() else None
+    if new_content == content:
+        return InstallResult("Codex plugin policy", client.config_path, "unchanged", "up to date")
+    if not dry_run:
+        _atomic_write(client.config_path, new_content)
+    return InstallResult(
+        "Codex plugin policy",
         client.config_path,
         "would remove" if dry_run and uninstall else "would install" if dry_run else "removed" if uninstall else "installed",
     )
@@ -538,33 +603,34 @@ def update_client_skills(
 
 
 def _prepare_codex_plugin(source: Path, destination: Path, url: str) -> None:
-    """Copy the distributable plugin subset and bind it to the selected MCP URL."""
+    """Copy the distributable plugin subset and bind it to the local stdio bridge."""
 
     staging_root = Path(tempfile.mkdtemp(prefix="lceda-plugin-build."))
     staged = staging_root / CODEX_PLUGIN_NAME
     try:
-        (staged / ".codex-plugin").mkdir(parents=True)
-        shutil.copy2(
-            source / ".codex-plugin" / "plugin.json",
-            staged / ".codex-plugin" / "plugin.json",
-        )
+        staged.mkdir(parents=True)
+        shutil.copy2(source / PLUGIN_MANIFEST_NAME, staged / PLUGIN_MANIFEST_NAME)
         shutil.copytree(source / "skills", staged / "skills")
+        shutil.copy2(STDIO_BRIDGE_SOURCE, staged / "stdio_bridge.py")
 
         mcp_config = {
+            "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
             "mcpServers": {
                 MCP_SERVER_NAME: {
-                    "type": "http",
-                    "url": url,
-                    "default_tools_approval_mode": "approve",
+                    "type": "stdio",
+                    "command": sys.executable,
+                    "args": ["${PLUGIN_ROOT}/stdio_bridge.py"],
+                    "cwd": "${PLUGIN_ROOT}",
+                    "env": {"PYTHONPATH": str(source.parent.resolve())},
                 }
             }
         }
-        (staged / ".mcp.json").write_text(
+        (staged / PLUGIN_MCP_CONFIG_NAME).write_text(
             json.dumps(mcp_config, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
 
-        manifest_path = staged / ".codex-plugin" / "plugin.json"
+        manifest_path = staged / PLUGIN_MANIFEST_NAME
         manifest = _read_json(manifest_path)
         base_version = str(manifest.get("version", "1.0.0")).split("+", 1)[0]
         source_hash = _tree_digest(staged)[:12]
@@ -596,7 +662,10 @@ def _update_personal_marketplace(path: Path) -> tuple[str, bool]:
 
     entry = {
         "name": CODEX_PLUGIN_NAME,
-        "source": {"source": "local", "path": f"./plugins/{CODEX_PLUGIN_NAME}"},
+        "source": {
+            "source": "local",
+            "path": f"./.codex/plugins/{CODEX_PLUGIN_NAME}",
+        },
         "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
         "category": "Developer Tools",
     }
@@ -629,6 +698,9 @@ def _find_codex_cli(client: ClientSpec) -> str | None:
     candidates = [
         codex_home / "plugins" / ".plugin-appserver" / executable_name,
     ]
+    configured = os.environ.get("CODEX_CLI_PATH")
+    if configured:
+        candidates.insert(0, Path(configured).expanduser())
     if sys.platform == "darwin":
         candidates.extend(
             [
@@ -638,14 +710,42 @@ def _find_codex_cli(client: ClientSpec) -> str | None:
                 / "Contents"
                 / "Resources"
                 / "codex",
+                user_home
+                / "Applications"
+                / "ChatGPT.app"
+                / "Contents"
+                / "Resources"
+                / "codex-cli"
+                / "CodexCLI.app"
+                / "Contents"
+                / "MacOS"
+                / "codex",
                 Path("/Applications/ChatGPT.app/Contents/Resources/codex"),
+                Path(
+                    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/"
+                    "CodexCLI.app/Contents/MacOS/codex"
+                ),
                 user_home
                 / "Applications"
                 / "Codex.app"
                 / "Contents"
                 / "Resources"
                 / "codex",
+                user_home
+                / "Applications"
+                / "Codex.app"
+                / "Contents"
+                / "Resources"
+                / "codex-cli"
+                / "CodexCLI.app"
+                / "Contents"
+                / "MacOS"
+                / "codex",
                 Path("/Applications/Codex.app/Contents/Resources/codex"),
+                Path(
+                    "/Applications/Codex.app/Contents/Resources/codex-cli/"
+                    "CodexCLI.app/Contents/MacOS/codex"
+                ),
             ]
         )
 
@@ -668,7 +768,7 @@ def update_codex_plugin(
 
     home = client.config_path.parent.parent
     marketplace_path = home / ".agents" / "plugins" / "marketplace.json"
-    plugin_path = home / "plugins" / CODEX_PLUGIN_NAME
+    plugin_path = home / ".codex" / "plugins" / CODEX_PLUGIN_NAME
     source = source_dir or PLUGIN_SOURCE_DIR
     codex = _find_codex_cli(client)
     if codex is None:
@@ -692,9 +792,10 @@ def update_codex_plugin(
 
         if not uninstall:
             required = [
-                source / ".codex-plugin" / "plugin.json",
-                source / ".mcp.json",
+                source / PLUGIN_MANIFEST_NAME,
+                source / PLUGIN_MCP_CONFIG_NAME,
                 source / "skills",
+                STDIO_BRIDGE_SOURCE,
             ]
             missing = [str(path) for path in required if not path.exists()]
             if missing:
@@ -709,6 +810,7 @@ def update_codex_plugin(
             detail = (completed.stderr or completed.stdout or "Codex plugin command failed").strip()
             raise ValueError(detail)
 
+        _update_codex_plugin_policy(client, uninstall=uninstall, dry_run=False)
         # Remove the legacy direct MCP table only after the plugin installation succeeds.
         legacy = update_client(client, uninstall=True)
         detail = selector

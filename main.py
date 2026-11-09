@@ -1,4 +1,8 @@
-"""Run the standalone JLCEDA AI backend with ``python main.py``."""
+"""Run the standalone HTTP/WS JLCEDA backend with ``python main.py``.
+
+Codex uses ``stdio_bridge.py`` instead; this entry point remains the manual
+fallback for MCP clients without plugin or stdio support.
+"""
 
 from __future__ import annotations
 
