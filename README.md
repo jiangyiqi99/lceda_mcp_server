@@ -62,7 +62,7 @@ python main.py
 
 - MCP：`http://127.0.0.1:8000/mcp`
 - Extension WebSocket：`ws://127.0.0.1:8000/ws`
-- 健康检查：`http://127.0.0.1:8000/health`
+- 健康检查：`http://127.0.0.1:8000/health`（返回 server 版本 `0.4.0`）
 - 兼容图片上传：`http://127.0.0.1:8000/upload/image`
 
 ## 自动配置 MCP Client

@@ -17,6 +17,7 @@ from starlette.routing import Mount, Route, WebSocketRoute
 
 from runtime import Runtime, create_runtime
 from settings import Settings
+from version import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ def create_app(
         return JSONResponse(
             {
                 "service": "jlceda-ai-agent",
+                "version": __version__,
                 "status": "ok",
                 "connected_projects": len(projects),
             }
