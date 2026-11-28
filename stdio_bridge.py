@@ -1,59 +1,63 @@
-"""Run the local Codex stdio MCP bridge and the LCEDA extension broker."""
+"""Stdio MCP entry point for every MCP client.
+
+Each client launches its own copy of this bridge. The bridge serves the full
+MCP tool surface over stdio and forwards every broker operation over HTTP to
+one shared standalone broker (``main.py``), which owns the extension WebSocket
+on ``127.0.0.1:8000``. If no broker is running the bridge starts one in the
+background; the broker exits on its own once no bridge has held a lease for
+two minutes. See ``bridge/supervisor.py`` for the lifecycle.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
+from pathlib import Path
 
-import uvicorn
-
-from application import create_app
-from runtime import create_runtime
+from bridge.supervisor import (
+    BrokerSupervisor,
+    RemoteEvents,
+    RemoteRegistry,
+    RemoteRouter,
+)
+from mcp_api.server import create_mcp_server
 from settings import Settings
+
+SERVER_DIR = Path(__file__).resolve().parent
+
+
+def create_bridge_server(supervisor: BrokerSupervisor) -> object:
+    return create_mcp_server(
+        RemoteRegistry(supervisor),  # type: ignore[arg-type]
+        RemoteRouter(supervisor),  # type: ignore[arg-type]
+        RemoteEvents(supervisor),  # type: ignore[arg-type]
+        inline_media=True,
+    )
 
 
 async def run_bridge(settings: Settings | None = None) -> None:
     settings = settings or Settings.from_env()
-    runtime = create_runtime(settings)
-    app = create_app(runtime=runtime, include_mcp=False)
-
-    config = uvicorn.Config(
-        app,
-        host=settings.host,
-        port=settings.port,
-        log_level=settings.log_level.lower(),
-        access_log=settings.access_log,
-    )
-    http_server = uvicorn.Server(config)
-    http_task = asyncio.create_task(http_server.serve(), name="lceda-broker-http")
-    stdio_task = asyncio.create_task(
-        runtime.mcp_server.run_stdio_async(), name="lceda-mcp-stdio"
-    )
+    supervisor = BrokerSupervisor(settings, server_dir=SERVER_DIR)
+    server = create_bridge_server(supervisor)
+    # Start or attach to the broker right away, without delaying the MCP
+    # handshake; tool calls wait on the same readiness gate.
+    lease_task = asyncio.create_task(supervisor.keep_alive(), name="lceda-broker-lease")
     try:
-        done, _pending = await asyncio.wait(
-            {http_task, stdio_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for task in done:
-            error = task.exception()
-            if error is not None:
-                raise error
+        await server.run_stdio_async()  # type: ignore[attr-defined]
     finally:
-        http_server.should_exit = True
-        for task in (http_task, stdio_task):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(http_task, stdio_task, return_exceptions=True)
+        lease_task.cancel()
+        await asyncio.gather(lease_task, return_exceptions=True)
+        await supervisor.close()
 
 
 def main() -> None:
     settings = Settings.from_env()
+    # stdout carries the MCP protocol; logging.basicConfig writes to stderr.
     logging.basicConfig(
         level=settings.log_level,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    logging.getLogger("mcp.server.streamable_http").setLevel(logging.WARNING)
     asyncio.run(run_bridge(settings))
 
 

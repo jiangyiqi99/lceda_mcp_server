@@ -20,6 +20,16 @@ class Settings:
     public_base_url: str | None = None
     log_level: str = "INFO"
     access_log: bool = False
+    # Standalone broker lifecycle. idle_exit_seconds=0 keeps the broker running
+    # forever (manual ``python main.py``); the stdio bridge spawns it with a
+    # positive value so it exits once no bridge has held a lease for that long.
+    idle_exit_seconds: float = 0.0
+    lease_ttl_seconds: float = 30.0
+    lease_renew_seconds: float = 10.0
+    # How long a bridge that just spawned the broker waits for an extension to
+    # register before letting tool calls through.
+    extension_wait_seconds: float = 30.0
+    broker_start_timeout_seconds: float = 15.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -63,4 +73,24 @@ class Settings:
             log_level=os.getenv("JLCEDA_LOG_LEVEL", defaults.log_level).upper(),
             access_log=os.getenv("JLCEDA_ACCESS_LOG", "").strip().lower()
             in {"1", "true", "yes", "on"},
+            idle_exit_seconds=float(
+                os.getenv("JLCEDA_IDLE_EXIT", str(defaults.idle_exit_seconds))
+            ),
+            lease_ttl_seconds=float(
+                os.getenv("JLCEDA_LEASE_TTL", str(defaults.lease_ttl_seconds))
+            ),
+            lease_renew_seconds=float(
+                os.getenv("JLCEDA_LEASE_RENEW", str(defaults.lease_renew_seconds))
+            ),
+            extension_wait_seconds=float(
+                os.getenv(
+                    "JLCEDA_EXTENSION_WAIT", str(defaults.extension_wait_seconds)
+                )
+            ),
+            broker_start_timeout_seconds=float(
+                os.getenv(
+                    "JLCEDA_BROKER_START_TIMEOUT",
+                    str(defaults.broker_start_timeout_seconds),
+                )
+            ),
         )

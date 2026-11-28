@@ -1,7 +1,9 @@
-"""Run the standalone HTTP/WS JLCEDA backend with ``python main.py``.
+"""Run the standalone HTTP/WS JLCEDA broker with ``python main.py``.
 
-Codex uses ``stdio_bridge.py`` instead; this entry point remains the manual
-fallback for MCP clients without plugin or stdio support.
+Stdio bridges (``stdio_bridge.py``) start this same entry point in the
+background with ``JLCEDA_IDLE_EXIT`` set, so it exits once no bridge holds a
+lease. Started by hand it runs until stopped and also serves HTTP MCP clients
+at ``/mcp``.
 """
 
 from __future__ import annotations

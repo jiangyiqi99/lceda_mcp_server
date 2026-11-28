@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator
+import signal
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from urllib.parse import quote
 
@@ -15,6 +16,8 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Mount, Route, WebSocketRoute
 
+from broker.router import BrokerError
+from protocol.bridge import BRIDGE_API_VERSION, encode_error
 from runtime import Runtime, create_runtime
 from settings import Settings
 from version import __version__
@@ -34,11 +37,32 @@ def _create_mcp_app(server: Any) -> Any:
         return server.streamable_http_app()
 
 
+# Lease holder used for plain HTTP MCP clients, so a spawned broker does not
+# exit underneath a client that talks to /mcp directly.
+HTTP_MCP_LEASE = "http-mcp"
+
+
+def _count_http_activity(app: Any, leases: Any) -> Any:
+    async def wrapped(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            leases.renew(HTTP_MCP_LEASE)
+        await app(scope, receive, send)
+
+    return wrapped
+
+
+def _request_shutdown() -> None:
+    # uvicorn installs handlers for SIGTERM via signal.signal, so raising it in
+    # the main thread triggers its normal graceful shutdown on every platform.
+    signal.raise_signal(signal.SIGTERM)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
     runtime: Runtime | None = None,
     include_mcp: bool = True,
+    on_idle: Callable[[], Awaitable[None] | None] | None = None,
 ) -> Starlette:
     runtime = runtime or create_runtime(settings)
     settings = runtime.settings
@@ -48,6 +72,7 @@ def create_app(
     images = runtime.images
     artifacts = runtime.artifacts
     mcp_server = runtime.mcp_server
+    leases = runtime.leases
 
     async def health(_request: Request) -> JSONResponse:
         projects = await registry.list_projects()
@@ -57,8 +82,81 @@ def create_app(
                 "version": __version__,
                 "status": "ok",
                 "connected_projects": len(projects),
+                "bridge_api": BRIDGE_API_VERSION,
+                "bridge_leases": leases.active_count(),
+                "idle_exit_seconds": settings.idle_exit_seconds,
             }
         )
+
+    async def _json_object(request: Request) -> dict[str, Any] | None:
+        try:
+            body = await request.json()
+        except ValueError:
+            return None
+        return body if isinstance(body, dict) else None
+
+    def _bad_request(message: str) -> JSONResponse:
+        return JSONResponse(
+            {"error": {"code": "BAD_REQUEST", "message": message}}, status_code=400
+        )
+
+    async def renew_lease(request: Request) -> JSONResponse:
+        body = await _json_object(request)
+        holder = body.get("bridge_id") if body else None
+        if not isinstance(holder, str) or not holder:
+            return _bad_request("bridge_id is required")
+        leases.renew(holder)
+        return JSONResponse(
+            {
+                "ok": True,
+                "ttl_seconds": settings.lease_ttl_seconds,
+                "connected_projects": len(await registry.list_projects()),
+            }
+        )
+
+    async def release_lease(request: Request) -> JSONResponse:
+        released = leases.release(request.path_params["bridge_id"])
+        return JSONResponse({"ok": True, "released": released})
+
+    async def bridge_projects(_request: Request) -> JSONResponse:
+        return JSONResponse({"projects": await registry.list_projects()})
+
+    async def bridge_rpc(request: Request) -> JSONResponse:
+        body = await _json_object(request)
+        if body is None:
+            return _bad_request("body must be a JSON object")
+        project_id = body.get("project_id")
+        method = body.get("method")
+        params = body.get("params")
+        capability = body.get("capability")
+        if not isinstance(project_id, str) or not isinstance(method, str):
+            return _bad_request("project_id and method must be strings")
+        if params is not None and not isinstance(params, dict):
+            return _bad_request("params must be an object")
+        if capability is not None and not isinstance(capability, str):
+            return _bad_request("capability must be a string")
+        try:
+            result = await router.request(
+                project_id, method, params, capability=capability
+            )
+        except BrokerError as error:
+            return JSONResponse({"ok": False, "error": encode_error(error)})
+        return JSONResponse({"ok": True, "result": result})
+
+    async def bridge_events(request: Request) -> JSONResponse:
+        body = await _json_object(request)
+        if body is None or not isinstance(body.get("project_id"), str):
+            return _bad_request("project_id is required")
+        try:
+            result = await runtime.events.poll(
+                body["project_id"],
+                int(body.get("after_sequence", 0)),
+                int(body.get("limit", 100)),
+                float(body.get("timeout_seconds", 0)),
+            )
+        except (TypeError, ValueError):
+            return _bad_request("after_sequence, limit and timeout_seconds must be numbers")
+        return JSONResponse(result)
 
     async def upload_image(request: Request) -> JSONResponse:
         # Legacy HTTP upload compatibility for older clients and manual main.py use.
@@ -180,17 +278,26 @@ def create_app(
             heartbeat_task = asyncio.create_task(websocket_broker.monitor_heartbeats())
             image_task = asyncio.create_task(images.cleanup_loop())
             artifact_task = asyncio.create_task(artifacts.cleanup_loop())
+            tasks = [heartbeat_task, image_task, artifact_task]
+            if settings.idle_exit_seconds > 0:
+                logger.info(
+                    "broker exits after %.0fs without a bridge lease",
+                    settings.idle_exit_seconds,
+                )
+                tasks.append(
+                    asyncio.create_task(
+                        leases.monitor_idle(
+                            settings.idle_exit_seconds,
+                            on_idle or _request_shutdown,
+                        )
+                    )
+                )
             try:
                 yield
             finally:
-                for task in (heartbeat_task, image_task, artifact_task):
+                for task in tasks:
                     task.cancel()
-                await asyncio.gather(
-                    heartbeat_task,
-                    image_task,
-                    artifact_task,
-                    return_exceptions=True,
-                )
+                await asyncio.gather(*tasks, return_exceptions=True)
                 await images.close()
                 await artifacts.close()
 
@@ -202,9 +309,17 @@ def create_app(
         Route("/upload/artifact", upload_artifact, methods=["POST"]),
         Route("/artifacts/{artifact_id:str}", serve_artifact, methods=["GET"]),
         WebSocketRoute("/ws", websocket_broker.endpoint),
+        # Internal API used by stdio bridges (see stdio_bridge.py).
+        Route("/bridge/lease", renew_lease, methods=["POST"]),
+        Route("/bridge/lease/{bridge_id:str}", release_lease, methods=["DELETE"]),
+        Route("/bridge/projects", bridge_projects, methods=["GET"]),
+        Route("/bridge/rpc", bridge_rpc, methods=["POST"]),
+        Route("/bridge/events", bridge_events, methods=["POST"]),
     ]
     if include_mcp:
-        routes.append(Mount("/", app=_create_mcp_app(mcp_server)))
+        routes.append(
+            Mount("/", app=_count_http_activity(_create_mcp_app(mcp_server), leases))
+        )
 
     inner_app = Starlette(
         debug=False,

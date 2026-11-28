@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from broker.events import EventBuffer
+from broker.leases import LeaseTracker
 from broker.registry import ProjectRegistry
 from broker.router import RequestRouter
 from broker.websocket_server import WebSocketBroker
@@ -23,6 +24,7 @@ class Runtime:
     websocket_broker: WebSocketBroker
     images: TemporaryImageStore
     artifacts: TemporaryArtifactStore
+    leases: LeaseTracker
     mcp_server: object
 
 
@@ -58,5 +60,6 @@ def create_runtime(
         websocket_broker=websocket_broker,
         images=images,
         artifacts=artifacts,
+        leases=LeaseTracker(settings.lease_ttl_seconds),
         mcp_server=mcp_server,
     )
