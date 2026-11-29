@@ -852,11 +852,16 @@ def update_client_skills(
         return InstallResult(label, target, "skipped", str(error))
 
 
-def _run_checked(command: list[str], what: str, run_command: Any) -> None:
-    completed = run_command(command, capture_output=True, text=True, check=False)
+def _run_checked(
+    command: list[str], what: str, run_command: Any, *, live_output: bool = False
+) -> None:
+    if live_output:
+        print(f"LCEDA MCP: {what}...", flush=True)
+    completed = run_command(command, capture_output=not live_output, text=True, check=False)
     if completed.returncode != 0:
         output = (completed.stderr or completed.stdout or "").strip()
-        raise ValueError(f"{what} failed: {output[-800:]}")
+        detail = f": {output[-800:]}" if output else ""
+        raise ValueError(f"{what} failed (exit code {completed.returncode}){detail}")
 
 
 def _copy_app_sources(source: Path, destination: Path) -> None:
@@ -943,12 +948,14 @@ def install_app_home(
                     [sys.executable, "-m", "venv", str(venv_dir)],
                     "creating the application venv",
                     run_command,
+                    live_output=True,
                 )
             _run_checked(
                 [str(python), "-m", "pip", "install", "--disable-pip-version-check",
                  "-r", str(requirements)],
                 "installing application dependencies",
                 run_command,
+                live_output=True,
             )
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(wanted + "\n", encoding="utf-8")
@@ -1314,7 +1321,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             skipped += 1
 
     if not args.uninstall:
-        app_result = install_app_home(app_home, dry_run=args.dry_run)
+        try:
+            app_result = install_app_home(app_home, dry_run=args.dry_run)
+        except KeyboardInterrupt:
+            print("\nInstallation interrupted. Run the same command again to retry.", file=sys.stderr)
+            return 130
         record(app_result)
         if app_result.status == "skipped":
             return 1

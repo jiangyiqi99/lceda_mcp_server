@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import pytest
 from install import (
     CODEX_PLUGIN_NAME,
     MCP_SERVER_NAME,
+    RUNTIME_REQUIREMENTS_STAMP,
     ClientSpec,
     Launch,
     _build_parser,
@@ -238,6 +240,7 @@ def test_codex_plugin_bundles_mcp_and_skills_and_removes_legacy_config(
 def test_codex_plugin_uses_desktop_cli_when_codex_is_not_on_path(
     tmp_path: Path, monkeypatch
 ) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
     home = tmp_path / "home"
     config_path = home / ".codex" / "config.toml"
     config_path.parent.mkdir(parents=True)
@@ -623,7 +626,8 @@ def _fake_venv_run(calls: list[list[str]]):
     def run(command, **kwargs):
         calls.append(command)
         if command[1:3] == ["-m", "venv"]:
-            python = Path(command[3]) / "bin" / "python"
+            relative_python = "Scripts/python.exe" if sys.platform == "win32" else "bin/python"
+            python = Path(command[3]) / relative_python
             python.parent.mkdir(parents=True)
             python.write_text("", encoding="utf-8")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
@@ -631,7 +635,14 @@ def _fake_venv_run(calls: list[list[str]]):
     return run
 
 
-def test_install_app_home_copies_server_venv_config_and_wrapper(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("platform", "wrapper_name", "python_path"),
+    [("win32", "lceda-mcp.cmd", "Scripts/python.exe"), ("linux", "lceda-mcp", "bin/python")],
+)
+def test_install_app_home_copies_server_venv_config_and_wrapper(
+    tmp_path: Path, monkeypatch, platform: str, wrapper_name: str, python_path: str
+) -> None:
+    monkeypatch.setattr(sys, "platform", platform)
     app_home = tmp_path / ".lceda_mcp"
     calls: list[list[str]] = []
 
@@ -647,8 +658,8 @@ def test_install_app_home_copies_server_venv_config_and_wrapper(tmp_path: Path) 
     assert not list(app.rglob("__pycache__"))
     assert json.loads((app_home / "config.json").read_text(encoding="utf-8")) == {"env": {}}
     assert (app_home / "logs").is_dir()
-    wrapper = (app_home / "bin" / "lceda-mcp").read_text(encoding="utf-8")
-    assert str(app_home / ".venv" / "bin" / "python") in wrapper
+    wrapper = (app_home / "bin" / wrapper_name).read_text(encoding="utf-8")
+    assert str(app_home / ".venv" / python_path) in wrapper
     assert str(app / "launcher.py") in wrapper
     assert [call[1:3] for call in calls[:2]] == [["-m", "venv"], ["-m", "pip"]]
     assert calls[2][1:] == ["-c", "import mcp, starlette, uvicorn"]
@@ -688,6 +699,41 @@ def test_dependency_check_failure_is_reported(tmp_path: Path) -> None:
 
     assert result.status == "skipped"
     assert "No module named mcp" in result.detail
+
+
+def test_interrupted_pip_install_can_be_retried(tmp_path: Path, monkeypatch, capsys) -> None:
+    app_home = tmp_path / "application"
+    client = ClientSpec("Cursor", tmp_path / "cursor" / "mcp.json")
+    monkeypatch.setenv("LCEDA_MCP_HOME", str(app_home))
+    monkeypatch.setattr("install.get_supported_clients", lambda: [client])
+    calls: list[list[str]] = []
+    fake_run = _fake_venv_run(calls)
+    interrupt = True
+
+    def run(command, **kwargs):
+        if command[1:3] == ["-m", "pip"]:
+            assert not kwargs.get("capture_output")
+            assert kwargs.get("stdout") is None and kwargs.get("stderr") is None
+            if interrupt:
+                raise KeyboardInterrupt
+        return fake_run(command, **kwargs)
+
+    def install_with_fake_pip(path, **kwargs):
+        return install_app_home(path, run_command=run, **kwargs)
+
+    monkeypatch.setattr("install.install_app_home", install_with_fake_pip)
+    assert main(["cursor"]) == 130
+    assert "interrupt" in capsys.readouterr().err.lower()
+    stamp = app_home / ".venv" / RUNTIME_REQUIREMENTS_STAMP
+    assert not stamp.exists()
+    assert not client.config_path.exists()
+
+    interrupt = False
+    calls.clear()
+    assert main(["cursor"]) == 0
+    assert calls[0][1:3] == ["-m", "pip"]
+    assert stamp.is_file()
+    assert client.config_path.is_file()
 
 
 def test_launcher_config_fills_env_without_overriding(tmp_path: Path) -> None:
